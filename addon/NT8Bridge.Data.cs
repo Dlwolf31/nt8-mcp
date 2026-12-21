@@ -53,6 +53,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 			if (seg.Length == 2 && seg[1] == "download" && method == "POST")	return Data_DownloadStart(body, ref status);
 			if (seg.Length == 3 && seg[1] == "download" && method == "GET")		return Data_DownloadStatus(seg[2], ref status);
 			if (seg.Length == 3 && seg[1] == "download" && method == "DELETE")	return Data_DownloadCancel(seg[2], ref status);
+			if (seg.Length == 2 && seg[1] == "export" && method == "POST")		return Data_ExportStart(body, ref status);
+			if (seg.Length == 3 && seg[1] == "export" && method == "GET")		return Data_ExportStatus(seg[2], ref status);
+			if (seg.Length == 3 && seg[1] == "export" && method == "DELETE")	return Data_ExportCancel(seg[2], ref status);
 			return null;
 		}
 
@@ -89,6 +92,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private static void Stop_Data()
 		{
 			Data_CancelAll("shutdown");
+			Data_ExportCancelAll("shutdown");
+			Data_ExportJoinShutdown();
 			Data_signal.Set();
 			// Only drop the reference when the thread really ended: a timed-out Join means a worker is
 			// still alive on the queue, and Start_Data's `Data_thread == null || !IsAlive` guard must
@@ -122,11 +127,15 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{
 						var pt = kind == "tick" ? Data.BarsPeriodType.Tick : kind == "minute" ? Data.BarsPeriodType.Minute : Data.BarsPeriodType.Day;
 						string got = mi.Invoke(null, new object[] { inst, pt }) as string;
-						if (!string.IsNullOrEmpty(got) && Directory.Exists(got)
-							&& string.Equals(new DirectoryInfo(got).Name, name, StringComparison.OrdinalIgnoreCase))
+						if (!string.IsNullOrEmpty(got) && Directory.Exists(got))
 						{
-							source = "BarsBytes.GetDataDir";
-							return got;
+							string leaf = new DirectoryInfo(got).Name;
+							if (string.Equals(leaf, name, StringComparison.OrdinalIgnoreCase)
+								|| string.Equals(leaf, inst.FullName, StringComparison.OrdinalIgnoreCase))
+							{
+								source = "BarsBytes.GetDataDir";
+								return got;
+							}
 						}
 					}
 					catch (Exception ex) { Log("Data coverage: GetDataDir(" + name + "," + kind + "): " + Deep(ex)); }
@@ -414,6 +423,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public volatile string	Current;				// the date being worked on, or null
 
 			public string			InstrumentName = "";
+			public string			ResolvedName = "";
 			public Instrument		Instrument;
 			public DateTime			From, To;
 			public string[]			Kinds = new string[0], Types = new string[0];
@@ -440,8 +450,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 			try
 			{
-				string name = JGetStr(req, "instrument", null);
-				if (string.IsNullOrEmpty(name)) return Err(ref status, 400, "instrument is required");
+				string name = (JGetStr(req, "instrument", null) ?? "").Trim();
+				if (name.Length == 0) return Err(ref status, 400, "instrument is required");
 				Instrument inst = null;
 				try { inst = Instrument.GetInstrument(name); } catch (Exception ex) { return Err(ref status, 400, "instrument '" + name + "': " + Deep(ex)); }
 				if (inst == null) return Err(ref status, 400, "unknown instrument '" + name + "'");
@@ -489,7 +499,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 				var job = new Data_Job
 				{
-					InstrumentName = inst.FullName, Instrument = inst, From = from.Date, To = to.Date,
+					InstrumentName = name, ResolvedName = inst.FullName, Instrument = inst, From = from.Date, To = to.Date,
 					Kinds = kinds, Types = types, Overwrite = JGetBool(req, "overwrite", false), Big = big,
 					Days = days, QueuedAt = DateTime.Now
 				};
@@ -565,6 +575,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return Obj(
 				P("id", Q(job.Id)), P("state", Q(job.State)),
 				P("instrument", Q(job.InstrumentName)),
+				P("instrumentResolved", Q(job.ResolvedName)),
 				P("from", Q(job.From.ToString("yyyyMMdd", CultureInfo.InvariantCulture))),
 				P("to", Q(job.To.ToString("yyyyMMdd", CultureInfo.InvariantCulture))),
 				P("kinds", Arr(job.Kinds.Select(Q))), P("types", Arr(job.Types.Select(Q))),
@@ -777,11 +788,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 		/// <summary>Is there already a file for this (kind, day, type)? tick files are hourly
 		/// (YYYYMMDDHHmm.&lt;Type&gt;.ncd), minute files daily, day files per YEAR — so for `day` the presence test is
 		/// necessarily "is there a file for that year", which is why `overwrite` is the honest switch there.</summary>
-		private static bool Data_HasDay(string kind, string name, DateTime day, string type)
+		private static bool Data_HasDay(string kind, string name, DateTime day, string type, Instrument inst)
 		{
 			try
 			{
-				string dir = Path.Combine(Core.Globals.UserDataDir, "db", kind, name);
+				string source;
+				string dir = Data_StoreDir(kind, name, inst, out source);
 				if (!Directory.Exists(dir)) return false;
 				string prefix = kind == "day" ? day.ToString("yyyy", CultureInfo.InvariantCulture) : day.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 				foreach (var f in Directory.EnumerateFiles(dir, prefix + "*." + type + ".ncd")) return true;
@@ -796,12 +808,13 @@ namespace NinjaTrader.NinjaScript.AddOns
 		/// (full = 23), Friday 17 (closes 17:00 ET: 17-18 files by time zone), Sunday any (evening only).
 		/// ponytail: fixed thresholds, not the instrument's TradingHours — a holiday half-day re-fetches each run
 		/// (a few seconds); read the session template if that ever costs real time.</summary>
-		private static bool Data_DayComplete(string kind, string name, DateTime day, string type)
+		private static bool Data_DayComplete(string kind, string name, DateTime day, string type, Instrument inst)
 		{
-			if (kind != "tick") return Data_HasDay(kind, name, day, type);
+			if (kind != "tick") return Data_HasDay(kind, name, day, type, inst);
 			try
 			{
-				string dir = Path.Combine(Core.Globals.UserDataDir, "db", kind, name);
+				string source;
+				string dir = Data_StoreDir(kind, name, inst, out source);
 				if (!Directory.Exists(dir)) return false;
 				int need = day.DayOfWeek == DayOfWeek.Sunday ? 1 : day.DayOfWeek == DayOfWeek.Friday ? 17 : 20;
 				return Directory.EnumerateFiles(dir, day.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "*." + type + ".ncd").Count() >= need;
@@ -845,10 +858,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 		private static void Data_HistDay(Data_Job job, string kind, DateTime day, string ds)
 		{
-			var wanted = job.Types.Where(t => job.Overwrite || !Data_DayComplete(kind, job.InstrumentName, day, t)).ToArray();
+			var wanted = job.Types.Where(t => job.Overwrite || !Data_DayComplete(kind, job.InstrumentName, day, t, job.Instrument)).ToArray();
 			if (wanted.Length == 0) { Data_Add(job.Skipped, ds + "/" + kind); return; }
 			// A partial day on disk (see Data_DayComplete) is replaced, not merged: overwrite it.
-			bool overwrite = job.Overwrite || wanted.Any(t => Data_HasDay(kind, job.InstrumentName, day, t));
+			bool overwrite = job.Overwrite || wanted.Any(t => Data_HasDay(kind, job.InstrumentName, day, t, job.Instrument));
 
 			var th = job.Instrument.MasterInstrument.TradingHours;
 			Func<Collection<Data.Bars>> freshColl = () =>
@@ -900,7 +913,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				if (!ok) { attempts.Add(label + ": download reported failure for " + string.Join(",", wanted)); continue; }
 
 				// Trust the store, not the callback: a "true" with nothing on disk is a silent gap later.
-				var written = wanted.Where(t => Data_HasDay(kind, job.InstrumentName, day, t)).ToArray();
+				var written = wanted.Where(t => Data_HasDay(kind, job.InstrumentName, day, t, job.Instrument)).ToArray();
 				if (written.Length == 0) { attempts.Add(label + ": reported success but wrote no .ncd for " + string.Join(",", wanted)); continue; }
 				Data_Add(job.Downloaded, ds + "/" + kind + " (" + string.Join(",", written) + ") via " + label);
 				return;
@@ -913,7 +926,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			string fbError;
 			if (Data_HistFallback(job, kind, day, wanted, out fbError))
 			{
-				var written = wanted.Where(t => Data_HasDay(kind, job.InstrumentName, day, t)).ToArray();
+				var written = wanted.Where(t => Data_HasDay(kind, job.InstrumentName, day, t, job.Instrument)).ToArray();
 				Data_Add(job.Downloaded, ds + "/" + kind + " (" + string.Join(",", written) + ") via fallback GetBars (connection chosen by NinjaTrader)");
 				return;
 			}
@@ -962,7 +975,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					return false;
 				}
 			}
-			var written = wanted.Where(t => Data_HasDay(kind, job.InstrumentName, day, t)).ToArray();
+			var written = wanted.Where(t => Data_HasDay(kind, job.InstrumentName, day, t, job.Instrument)).ToArray();
 			if (written.Length == 0)
 			{
 				error = "no error, but wrote no .ncd for " + string.Join(",", wanted)
